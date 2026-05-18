@@ -749,3 +749,279 @@ func TestSubmitFuture_Panic恢复(t *testing.T) {
 	// 池应继续正常工作
 	p.Stop()
 }
+
+// ==================== Phase 4: 动态扩缩容 + 统计 ====================
+
+func TestResize_Expand(t *testing.T) {
+	// 队列足够大，避免 Submit 阻塞
+	p := New(2, WithQueueSize(20))
+	defer p.Stop()
+
+	if err := p.Resize(5); err != nil {
+		t.Fatalf("Resize 返回错误: %v", err)
+	}
+	if p.Size() != 5 {
+		t.Fatalf("期望 Size()=5, 实际: %d", p.Size())
+	}
+
+	// 用阻塞任务验证并发度达到 5
+	var running atomic.Int32
+	var maxConcurrent atomic.Int32
+	block := make(chan struct{})
+
+	for i := 0; i < 10; i++ {
+		p.Submit(func() {
+			cur := running.Add(1)
+			for {
+				old := maxConcurrent.Load()
+				if cur <= old || maxConcurrent.CompareAndSwap(old, cur) {
+					break
+				}
+			}
+			<-block
+			running.Add(-1)
+		})
+	}
+
+	// 等待所有 worker 都开始执行
+	time.Sleep(50 * time.Millisecond)
+	max := maxConcurrent.Load()
+	if max < 5 {
+		t.Fatalf("期望最大并发 >= 5, 实际: %d", max)
+	}
+
+	close(block)
+}
+
+func TestResize_Shrink(t *testing.T) {
+	p := New(5, WithQueueSize(20))
+	defer p.Stop()
+
+	if err := p.Resize(2); err != nil {
+		t.Fatalf("Resize 返回错误: %v", err)
+	}
+	if p.Size() != 2 {
+		t.Fatalf("期望 Size()=2, 实际: %d", p.Size())
+	}
+
+	// 提交快速任务触发 worker 缩容检查（worker 只在完成任务后才检查是否退出）
+	for i := 0; i < 20; i++ {
+		p.Submit(func() {})
+	}
+	// 等待所有快速任务完成，多余 worker 退出
+	time.Sleep(300 * time.Millisecond)
+
+	// 验证缩容后池仍能正常工作
+	var count atomic.Int32
+	for i := 0; i < 10; i++ {
+		p.Submit(func() { count.Add(1) })
+	}
+	p.Stop()
+
+	if int(count.Load()) != 10 {
+		t.Fatalf("期望完成 10 个任务, 实际: %d", count.Load())
+	}
+}
+
+func TestResize_SameSize(t *testing.T) {
+	p := New(5)
+	defer p.Stop()
+
+	if err := p.Resize(5); err != nil {
+		t.Fatalf("Resize 返回错误: %v", err)
+	}
+	if p.Size() != 5 {
+		t.Fatalf("期望 Size()=5, 实际: %d", p.Size())
+	}
+}
+
+func TestResize_ToZero(t *testing.T) {
+	p := New(3)
+
+	var count atomic.Int32
+	for i := 0; i < 6; i++ {
+		p.Submit(func() {
+			time.Sleep(10 * time.Millisecond)
+			count.Add(1)
+		})
+	}
+
+	if err := p.Resize(0); err != nil {
+		t.Fatalf("Resize(0) 返回错误: %v", err)
+	}
+
+	p.Stop()
+
+	// Resize(0) 不影响已提交的任务，worker 会在完成当前任务后退出
+	if int(count.Load()) != 6 {
+		t.Fatalf("期望完成 6 个任务, 实际: %d", count.Load())
+	}
+}
+
+func TestResize_Negative(t *testing.T) {
+	p := New(3)
+	defer p.Stop()
+
+	err := p.Resize(-1)
+	if err != ErrInvalidSize {
+		t.Fatalf("期望 ErrInvalidSize, 实际: %v", err)
+	}
+}
+
+func TestResize_StoppedPool(t *testing.T) {
+	p := New(3)
+	p.Stop()
+
+	err := p.Resize(10)
+	if err != ErrPoolStopped {
+		t.Fatalf("期望 ErrPoolStopped, 实际: %v", err)
+	}
+}
+
+func TestResize_ConcurrentResize(t *testing.T) {
+	p := New(5)
+	defer p.Stop()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		n := i
+		go func() {
+			defer wg.Done()
+			p.Resize(n%10 + 1)
+		}()
+	}
+	wg.Wait()
+	// 不 panic 即通过（配合 -race 检测数据竞争）
+}
+
+func TestResize_DuringTaskExecution(t *testing.T) {
+	p := New(2, WithQueueSize(20))
+
+	block := make(chan struct{})
+	for i := 0; i < 5; i++ {
+		p.Submit(func() { <-block })
+	}
+
+	// 任务执行期间扩容
+	if err := p.Resize(5); err != nil {
+		t.Fatalf("Resize 返回错误: %v", err)
+	}
+
+	// 新 worker 应该启动并处理排队的任务
+	time.Sleep(50 * time.Millisecond)
+	close(block)
+	p.Stop()
+}
+
+func TestResize_ShrinkNoTaskLoss(t *testing.T) {
+	p := New(5, WithQueueSize(200))
+
+	var count atomic.Int32
+	n := 100
+	for i := 0; i < n; i++ {
+		p.Submit(func() {
+			time.Sleep(time.Millisecond)
+			count.Add(1)
+		})
+	}
+
+	// 缩容期间任务不能丢失
+	if err := p.Resize(2); err != nil {
+		t.Fatalf("Resize 返回错误: %v", err)
+	}
+
+	p.Stop()
+
+	if int(count.Load()) != n {
+		t.Fatalf("期望完成 %d 个任务, 实际: %d", n, count.Load())
+	}
+}
+
+func TestStats_BasicSnapshot(t *testing.T) {
+	p := New(3)
+	defer p.Stop()
+
+	for i := 0; i < 5; i++ {
+		p.Submit(func() {
+			time.Sleep(10 * time.Millisecond)
+		})
+	}
+
+	// 等任务开始执行
+	time.Sleep(5 * time.Millisecond)
+
+	s := p.Stats()
+	if s.TotalSubmitted != 5 {
+		t.Fatalf("期望 TotalSubmitted=5, 实际: %d", s.TotalSubmitted)
+	}
+	if s.Size != 3 {
+		t.Fatalf("期望 Size=3, 实际: %d", s.Size)
+	}
+}
+
+func TestStats_CompletedCount(t *testing.T) {
+	p := New(3)
+
+	done := make(chan struct{})
+	for i := 0; i < 5; i++ {
+		p.Submit(func() {
+			<-done
+		})
+	}
+	close(done)
+	p.Stop()
+
+	s := p.Stats()
+	if s.TotalSubmitted != 5 {
+		t.Fatalf("期望 TotalSubmitted=5, 实际: %d", s.TotalSubmitted)
+	}
+	if s.TotalCompleted != 5 {
+		t.Fatalf("期望 TotalCompleted=5, 实际: %d", s.TotalCompleted)
+	}
+	if s.TotalPanicked != 0 {
+		t.Fatalf("期望 TotalPanicked=0, 实际: %d", s.TotalPanicked)
+	}
+}
+
+func TestStats_PanickedCount(t *testing.T) {
+	p := New(2, WithPanicHandler(func(r any) {}))
+
+	for i := 0; i < 3; i++ {
+		p.Submit(func() { panic("boom") })
+	}
+	p.Stop()
+
+	s := p.Stats()
+	if s.TotalPanicked != 3 {
+		t.Fatalf("期望 TotalPanicked=3, 实际: %d", s.TotalPanicked)
+	}
+	if s.TotalCompleted != 0 {
+		t.Fatalf("期望 TotalCompleted=0, 实际: %d", s.TotalCompleted)
+	}
+}
+
+func TestStats_SubmittedCount(t *testing.T) {
+	p := New(3)
+
+	p.Submit(func() {})
+	p.TrySubmit(func() {})
+	p.SubmitWithTimeout(func(ctx context.Context) {}, time.Second)
+	p.Stop()
+
+	s := p.Stats()
+	if s.TotalSubmitted != 3 {
+		t.Fatalf("期望 TotalSubmitted=3, 实际: %d", s.TotalSubmitted)
+	}
+}
+
+func TestStats_AfterResize(t *testing.T) {
+	p := New(5)
+	defer p.Stop()
+
+	p.Resize(10)
+	s := p.Stats()
+	if s.Size != 10 {
+		t.Fatalf("期望 Size=10, 实际: %d", s.Size)
+	}
+}

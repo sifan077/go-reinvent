@@ -5,6 +5,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,17 +37,20 @@ type Pool interface {
 
 // FixedPool 是固定大小的协程池实现。
 //
-// 内部维护 size 个常驻 worker goroutine，每个 worker 从 taskCh 中竞争获取任务。
+// 内部维护常驻 worker goroutine，每个 worker 从 taskCh 中竞争获取任务。
 // 任务通过 Submit/TrySubmit 提交到 taskCh，worker 取出后在 safeRun 中执行并捕获 panic。
-// 停止时关闭 taskCh（优雅）或 quit 通道（立即），worker 检测到信号后自行退出。
+// 支持通过 Resize 动态调整 worker 数量；停止时关闭 taskCh（优雅）或 quit 通道（立即）。
 type FixedPool struct {
-	size         int            // 配置的 worker 数量
-	taskCh       chan func()     // 任务队列
-	wg           sync.WaitGroup // 等待 worker 退出
-	quit         chan struct{}   // 通知 worker 停止
-	stopped      atomic.Bool    // 是否已停止
-	running      atomic.Int32   // 当前执行任务的 worker 数
-	panicHandler func(r any)    // panic 回调
+	taskCh         chan func()    // 任务队列
+	wg             sync.WaitGroup // 等待 worker 退出
+	quit           chan struct{}  // 通知 worker 停止
+	stopped        atomic.Bool    // 是否已停止
+	running        atomic.Int32   // 当前执行任务的 worker 数
+	panicHandler   func(r any)    // panic 回调
+	targetSize     atomic.Int32   // 目标 worker 数（Resize 修改此值）
+	currentWorkers atomic.Int32   // 当前存活 worker 数
+	resizeMu       sync.Mutex     // 序列化 Resize 与 Stop/StopNow
+	stats          stats          // 原子计数器
 }
 
 // 接口合规检查
@@ -69,11 +73,13 @@ func New(size int, opts ...Option) *FixedPool {
 	}
 
 	p := &FixedPool{
-		size:         size,
 		taskCh:       make(chan func(), queueSize),
 		quit:         make(chan struct{}),
 		panicHandler: cfg.panicHandler,
 	}
+
+	p.targetSize.Store(int32(size))
+	p.currentWorkers.Store(int32(size))
 
 	// 启动 worker
 	p.wg.Add(size)
@@ -85,9 +91,11 @@ func New(size int, opts ...Option) *FixedPool {
 }
 
 // worker 是 worker goroutine 的主循环。
-// 每个 worker 持续从 taskCh 中取任务执行，直到收到 quit 信号或 taskCh 被关闭。
+// 每个 worker 持续从 taskCh 中取任务执行，直到收到 quit 信号、taskCh 被关闭或需要缩容退出。
 func (p *FixedPool) worker() {
+	defer p.currentWorkers.Add(-1)
 	defer p.wg.Done()
+
 	for {
 		select {
 		case task, ok := <-p.taskCh:
@@ -95,6 +103,11 @@ func (p *FixedPool) worker() {
 				return
 			}
 			p.safeRun(task)
+			// 完成任务后检查是否需要缩容。
+			// 仅当队列为空时才退出，避免缩容期间丢弃已排队的任务。
+			if p.currentWorkers.Load() > p.targetSize.Load() && len(p.taskCh) == 0 {
+				return
+			}
 		case <-p.quit:
 			return
 		}
@@ -110,6 +123,7 @@ func (p *FixedPool) safeRun(task func()) {
 
 	defer func() {
 		if r := recover(); r != nil {
+			p.stats.totalPanicked.Add(1)
 			if p.panicHandler != nil {
 				p.panicHandler(r)
 			}
@@ -117,6 +131,7 @@ func (p *FixedPool) safeRun(task func()) {
 	}()
 
 	task()
+	p.stats.totalCompleted.Add(1)
 }
 
 // Submit 提交任务，池满时阻塞等待。
@@ -125,6 +140,7 @@ func (p *FixedPool) Submit(task func()) {
 		return
 	}
 	p.taskCh <- task
+	p.stats.totalSubmitted.Add(1)
 }
 
 // TrySubmit 非阻塞提交，池满或已停止时返回 false。
@@ -134,6 +150,7 @@ func (p *FixedPool) TrySubmit(task func()) bool {
 	}
 	select {
 	case p.taskCh <- task:
+		p.stats.totalSubmitted.Add(1)
 		return true
 	default:
 		return false
@@ -154,6 +171,7 @@ func (p *FixedPool) SubmitWithTimeout(task func(ctx context.Context), timeout ti
 		defer cancel()
 		task(ctx)
 	}
+	p.stats.totalSubmitted.Add(1)
 	return true
 }
 
@@ -163,6 +181,9 @@ func (p *FixedPool) Stop() {
 	if !p.stopped.CompareAndSwap(false, true) {
 		return
 	}
+	// 同步屏障：等待任何进行中的 Resize 完成，确保 wg.Add 不会在 wg.Wait 之后调用
+	p.resizeMu.Lock()
+	p.resizeMu.Unlock()
 	// 关闭 taskCh：worker 消费完剩余任务后会收到 ok=false 从而退出
 	close(p.taskCh)
 	p.wg.Wait()
@@ -174,6 +195,9 @@ func (p *FixedPool) StopNow() {
 	if !p.stopped.CompareAndSwap(false, true) {
 		return
 	}
+	// 同步屏障：等待任何进行中的 Resize 完成
+	p.resizeMu.Lock()
+	p.resizeMu.Unlock()
 	// 关闭 quit 通道，所有 worker 的 select 会收到通知并退出
 	close(p.quit)
 	// 排空 taskCh：防止有 goroutine 阻塞在发送端（如 Submit）
@@ -194,7 +218,52 @@ func (p *FixedPool) Waiting() int {
 	return len(p.taskCh)
 }
 
-// Size 返回池的 worker 容量。
+// Size 返回池的目标 worker 容量。
 func (p *FixedPool) Size() int {
-	return p.size
+	return int(p.targetSize.Load())
+}
+
+// ErrInvalidSize 是 Resize 传入负值时返回的错误。
+var ErrInvalidSize = errors.New("pool: size must be non-negative")
+
+// Resize 动态调整池的 worker 数量。
+// newSize 是目标 worker 数，必须 >= 0。Resize(0) 会使所有 worker 在完成当前任务后退出。
+// 返回 ErrInvalidSize 如果 newSize < 0，返回 ErrPoolStopped 如果池已停止。
+// Resize 是并发安全的。
+func (p *FixedPool) Resize(newSize int) error {
+	if newSize < 0 {
+		return ErrInvalidSize
+	}
+
+	p.resizeMu.Lock()
+	defer p.resizeMu.Unlock()
+
+	if p.stopped.Load() {
+		return ErrPoolStopped
+	}
+
+	p.targetSize.Store(int32(newSize))
+
+	current := int(p.currentWorkers.Load())
+	if newSize > current {
+		// 扩容：启动新 worker
+		delta := newSize - current
+		p.currentWorkers.Add(int32(delta))
+		p.wg.Add(delta)
+		for i := 0; i < delta; i++ {
+			go p.worker()
+		}
+	}
+	// 缩容：只更新 targetSize，worker 完成当前任务后通过 tryShrink 自行退出
+
+	return nil
+}
+
+// Stats 返回池的统计信息快照。
+func (p *FixedPool) Stats() Stats {
+	s := p.stats.snapshot()
+	s.Running = int(p.running.Load())
+	s.Waiting = len(p.taskCh)
+	s.Size = int(p.targetSize.Load())
+	return s
 }

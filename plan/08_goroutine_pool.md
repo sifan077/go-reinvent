@@ -362,11 +362,11 @@ func SubmitFuture[T any](p *FixedPool, task func() (T, error)) *Future[T] {
       TotalSubmitted  int64  // 累计提交任务数
       TotalCompleted  int64  // 累计完成任务数
       TotalPanicked   int64  // 累计 panic 次数
-      TotalTimedOut   int64  // 累计超时次数
       Running         int    // 当前执行中
       Waiting         int    // 队列等待中
       Size            int    // 池容量（目标 worker 数）
   }
+  注：TotalTimedOut 未实现，因为 SubmitWithTimeout 使用协作式取消，无法可靠检测任务是否真的超时。
 ```
 
 ### 修改内容
@@ -380,11 +380,11 @@ pkg/pool/
 
 ### 测试计划
 
-- [ ] Resize 扩容：新 worker 启动并处理任务
-- [ ] Resize 缩容：多余 worker 退出，不丢任务
-- [ ] Stats 返回正确的统计数据
-- [ ] 扩缩容期间任务不丢失
-- [ ] 并发 Resize 安全
+- [x] Resize 扩容：新 worker 启动并处理任务
+- [x] Resize 缩容：多余 worker 退出，不丢任务
+- [x] Stats 返回正确的统计数据
+- [x] 扩缩容期间任务不丢失
+- [x] 并发 Resize 安全
 
 ---
 
@@ -456,8 +456,9 @@ func main() {
 
 ```
 pkg/pool/
-├── pool.go       # Pool 接口 + FixedPool 实现
+├── pool.go       # Pool 接口 + FixedPool 实现（含 Resize、Stats）
 ├── future.go     # Future 泛型实现 + 哨兵错误
+├── stats.go      # Stats 结构体 + 原子计数器
 ├── option.go     # Option 模式配置
 └── pool_test.go  # 全量测试
 ```
